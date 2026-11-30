@@ -1,6 +1,6 @@
 # Qwen3-TTS Cantonese Server
 
-[![GitHub](https://img.shields.io/badge/GitHub-Wereling1992%2Fqwen3--tts--cantonese-blue?logo=github)](https://github.com/Wereling1992/qwen3-tts-cantonese-server)
+[![GitHub](https://img.shields.io/badge/GitHub-Wereling1992%2Fqwen3--tts--cantonese--server-blue?logo=github)](https://github.com/Wereling1992/qwen3-tts-cantonese-server)
 [![Docker Pulls](https://img.shields.io/docker/pulls/wereling1992/qwen3-tts-cantonese)](https://hub.docker.com/r/wereling1992/qwen3-tts-cantonese)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
