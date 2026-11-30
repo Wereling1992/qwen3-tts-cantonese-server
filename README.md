@@ -1,5 +1,9 @@
 # Qwen3-TTS Cantonese Server
 
+[![GitHub](https://img.shields.io/badge/GitHub-Wereling1992%2Fqwen3--tts--cantonese-blue?logo=github)](https://github.com/Wereling1992/qwen3-tts-cantonese)
+[![Docker Pulls](https://img.shields.io/docker/pulls/wereling1992/qwen3-tts-cantonese)](https://hub.docker.com/r/wereling1992/qwen3-tts-cantonese)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+
 Hong Kong **Cantonese** Text-to-Speech server (**CPU-only**) with an **OpenAI-compatible** API.
 
 - **Model**: [jmtl/hk-cantonese-cc0-qwen3-tts-GGUF](https://huggingface.co/jmtl/hk-cantonese-cc0-qwen3-tts-GGUF) (v0.0.5)
