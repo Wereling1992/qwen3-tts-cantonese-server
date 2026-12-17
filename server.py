@@ -11,23 +11,21 @@ from __future__ import annotations
 import argparse
 import hmac
 import io
-import logging
 import os
 import re
 import subprocess
 import tempfile
 import threading
 import time
+import wave
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
-import psutil
-import soundfile as sf
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 
 # ---------------------------------------------------------------------------
 # Config
@@ -56,8 +54,6 @@ PORT = int(os.environ.get("PORT", "3430"))
 
 CACHE_MAX_ITEMS = 128
 CACHE_MAX_BYTES = 256 * 1024 * 1024
-
-logger = logging.getLogger("qwen3_tts_server")
 
 
 def validate_config(
@@ -96,7 +92,6 @@ validate_config(
     port=PORT,
 )
 
-PROCESS = psutil.Process()
 CLI_LOCK = threading.Lock()  # qwen3-tts-cli is not designed for concurrent use
 
 # ---------------------------------------------------------------------------
@@ -110,7 +105,7 @@ app = FastAPI(
         "Model: jmtl/hk-cantonese-cc0-qwen3-tts-GGUF (v0.0.5). "
         "Runtime: Danmoreng/qwen3-tts.cpp"
     ),
-    version="1.0.1",
+    version="1.1.0",
 )
 
 
@@ -237,6 +232,44 @@ def run_cli(
         raise RuntimeError(f"CLI failed (code {proc.returncode}): {err[:800]}")
 
 
+def _read_wav_pcm16(source: Path | io.BytesIO) -> tuple[np.ndarray, int]:
+    """Read a PCM16 WAV produced by qwen3-tts-cli as mono float32 samples.
+
+    Upstream qwen3-tts.cpp save_audio_file() always writes mono 16-bit PCM
+    (audio_format=1, num_channels=1, bits_per_sample=16; pinned commit
+    16bb5af), and we validate the header rather than assuming it blindly.
+    """
+    if isinstance(source, Path):
+        with open(source, "rb") as f:
+            with wave.open(f, "rb") as wav:
+                return _decode_wav_pcm16(wav)
+    with wave.open(source, "rb") as wav:
+        return _decode_wav_pcm16(wav)
+
+
+def _decode_wav_pcm16(wav: wave.Wave_read) -> tuple[np.ndarray, int]:
+    if wav.getsampwidth() != 2:
+        raise ValueError("Expected 16-bit PCM WAV from CLI")
+    channels = wav.getnchannels()
+    sample_rate = wav.getframerate()
+    frames = wav.readframes(wav.getnframes())
+    samples = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+    if channels > 1:
+        samples = samples.reshape(-1, channels).mean(axis=1)
+    return samples, sample_rate
+
+
+def _encode_wav_pcm16(samples: np.ndarray, sample_rate: int) -> bytes:
+    pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
 def synthesize_to_wav_bytes(
     text: str,
     seed: int = DEFAULT_SEED,
@@ -262,9 +295,7 @@ def synthesize_to_wav_bytes(
                 seed=chunk_seed,
                 temperature=temperature,
             )
-            data, sr = sf.read(out_path, dtype="float32")
-            if data.ndim > 1:
-                data = data.mean(axis=1)
+            data, sr = _read_wav_pcm16(out_path)
             sample_rate = sr
             audio_parts.append(data)
 
@@ -285,9 +316,7 @@ def synthesize_to_wav_bytes(
     if peak > 0.99:
         full = full * (0.99 / peak)
 
-    buf = io.BytesIO()
-    sf.write(buf, full, sample_rate, format="WAV", subtype="PCM_16")
-    return buf.getvalue()
+    return _encode_wav_pcm16(full, sample_rate)
 
 
 def wav_to_format(wav_bytes: bytes, fmt: str) -> tuple[bytes, str]:
@@ -296,37 +325,20 @@ def wav_to_format(wav_bytes: bytes, fmt: str) -> tuple[bytes, str]:
     if fmt == "wav":
         return wav_bytes, "audio/wav"
     if fmt == "pcm":
-        # raw s16le
-        data, sr = sf.read(io.BytesIO(wav_bytes), dtype="int16")
-        return data.tobytes(), "audio/pcm"
-    if fmt in {"mp3", "mpeg"}:
-        # Use ffmpeg if available
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp = Path(tmpdir)
-            in_path = tmp / "in.wav"
-            out_path = tmp / "out.mp3"
-            in_path.write_bytes(wav_bytes)
-            proc = subprocess.run(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-i",
-                    str(in_path),
-                    "-codec:a",
-                    "libmp3lame",
-                    "-qscale:a",
-                    "2",
-                    str(out_path),
-                ],
-                capture_output=True,
-                timeout=60,
-            )
-            if proc.returncode != 0 or not out_path.exists():
-                err = (proc.stderr or b"").decode("utf-8", errors="replace")[:300]
-                logger.warning("ffmpeg mp3 conversion failed, falling back to WAV: %s", err)
-                return wav_bytes, "audio/wav"
-            return out_path.read_bytes(), "audio/mpeg"
-    raise ValueError(f"Unsupported response_format: {fmt!r}")
+        # raw s16le mono
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
+            if wav.getsampwidth() != 2:
+                raise ValueError("Expected 16-bit PCM WAV")
+            channels = wav.getnchannels()
+            frames = wav.readframes(wav.getnframes())
+        if channels > 1:
+            samples = np.frombuffer(frames, dtype="<i2")
+            samples = samples.reshape(-1, channels).mean(axis=1)
+            frames = samples.astype("<i2").tobytes()
+        return frames, "audio/pcm"
+    raise ValueError(
+        f"Unsupported response_format: {fmt!r}; only 'wav' and 'pcm' are supported"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -375,14 +387,16 @@ class ResultCache:
 
 RESULT_CACHE = ResultCache()
 
-_ALLOWED_FORMATS = {"wav", "mp3", "mpeg", "pcm"}
+_ALLOWED_FORMATS = {"wav", "pcm"}
 
 
 def canonical_format(fmt: str) -> str:
     fmt = (fmt or "wav").strip().lower()
     if fmt not in _ALLOWED_FORMATS:
-        raise ValueError(f"Unsupported response_format: {fmt!r}")
-    return "mp3" if fmt == "mpeg" else fmt
+        raise ValueError(
+            f"Unsupported response_format: {fmt!r}; only 'wav' and 'pcm' are supported"
+        )
+    return fmt
 
 
 # ---------------------------------------------------------------------------
@@ -394,20 +408,28 @@ class SpeechRequest(BaseModel):
     input: str = Field(..., min_length=1, max_length=4096)
     voice: str = Field(default="hk_voice_343")
     response_format: str = Field(default="wav")
-    speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    speed: float = Field(default=1.0)
     # Extra
     seed: Optional[int] = Field(default=None, ge=0)
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
-
-    @field_validator("response_format")
-    @classmethod
-    def _validate_response_format(cls, value: str) -> str:
-        return canonical_format(value)
 
 
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
+
+def _rss_mb() -> float:
+    """Current RSS in MB from /proc/self/statm; returns 0.0 off Linux."""
+    try:
+        with open("/proc/self/statm", encoding="ascii") as f:
+            resident_pages = int(f.read().split()[1])
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if resident_pages < 0 or page_size <= 0:
+            return 0.0
+        return round(resident_pages * page_size / 1024 / 1024, 1)
+    except (OSError, ValueError, IndexError, AttributeError):
+        return 0.0
+
 
 @app.get("/health")
 def health() -> JSONResponse:
@@ -424,7 +446,7 @@ def health() -> JSONResponse:
         "cli_exists": cli_ok,
         "talker_ready": talker_ok,
         "codec_ready": codec_ok,
-        "rss_mb": round(PROCESS.memory_info().rss / 1024 / 1024, 1),
+        "rss_mb": _rss_mb(),
         "max_chars_per_chunk": MAX_CHARS_PER_CHUNK,
     }
     return JSONResponse(content=payload, status_code=200 if ready else 503)
@@ -472,8 +494,16 @@ def create_speech(
     # Voice is fixed for this model; accept any but always use the baked one
     seed = body.seed if body.seed is not None else DEFAULT_SEED
     temperature = body.temperature if body.temperature is not None else 0.9
-    fmt = canonical_format(body.response_format)
+    try:
+        fmt = canonical_format(body.response_format)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     speed = float(body.speed)
+    if speed != 1.0:
+        raise HTTPException(
+            status_code=400,
+            detail="speed adjustments are not supported; only speed=1.0 is allowed",
+        )
 
     t0 = time.perf_counter()
     cache_key = (text, seed, float(temperature), SPEAKER, speed, fmt)
@@ -503,16 +533,6 @@ def create_speech(
 
     data, media_type = wav_to_format(wav_bytes, fmt)
 
-    # Optional speed change via ffmpeg (simple pitch-preserving time stretch is hard;
-    # for now we only support speed≈1.0 cleanly; non-1.0 is best-effort)
-    speed_fallback = False
-    if abs(speed - 1.0) > 0.05 and fmt in {"wav", "mp3", "pcm"}:
-        try:
-            data = apply_atempo(data, media_type, speed)
-        except Exception as e:
-            speed_fallback = True
-            logger.warning("Speed adjustment failed; returning original speed: %s", e)
-
     elapsed = time.perf_counter() - t0
     chunk_count = len(chunk_text(text))
     RESULT_CACHE.put(cache_key, data, media_type, chunk_count)
@@ -522,49 +542,7 @@ def create_speech(
         "X-Chunks": str(chunk_count),
         "X-Cache": "MISS",
     }
-    if speed_fallback:
-        headers["X-Speed-Fallback"] = "1"
     return Response(content=data, media_type=media_type, headers=headers)
-
-
-def apply_atempo(data: bytes, media_type: str, speed: float) -> bytes:
-    """Best-effort speed change with ffmpeg atempo filter."""
-    speed = max(0.5, min(2.0, speed))
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp = Path(tmpdir)
-        in_path = tmp / "in.bin"
-        out_path = tmp / "out.bin"
-        in_path.write_bytes(data)
-
-        if media_type == "audio/wav":
-            cmd = [
-                "ffmpeg", "-y", "-i", str(in_path),
-                "-filter:a", f"atempo={speed}",
-                "-f", "wav", str(out_path),
-            ]
-        elif media_type == "audio/mpeg":
-            cmd = [
-                "ffmpeg", "-y", "-i", str(in_path),
-                "-filter:a", f"atempo={speed}",
-                "-codec:a", "libmp3lame", "-qscale:a", "2",
-                "-f", "mp3", str(out_path),
-            ]
-        else:
-            # pcm s16le 24k mono
-            cmd = [
-                "ffmpeg", "-y",
-                "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", str(in_path),
-                "-filter:a", f"atempo={speed}",
-                "-f", "s16le", str(out_path),
-            ]
-        try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=60)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            raise RuntimeError(f"ffmpeg atempo failed: {e}") from e
-        if proc.returncode != 0 or not out_path.exists():
-            err = (proc.stderr or b"").decode("utf-8", errors="replace")[:300]
-            raise RuntimeError(f"ffmpeg atempo failed (code {proc.returncode}): {err}")
-        return out_path.read_bytes()
 
 
 # ---------------------------------------------------------------------------

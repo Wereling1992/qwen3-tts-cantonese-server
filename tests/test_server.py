@@ -5,17 +5,28 @@ os.environ.setdefault("API_KEY", "test-secret-key")
 if os.environ["API_KEY"].strip().lower() in {"", "changeme"}:
     os.environ["API_KEY"] = "test-secret-key"
 
-import subprocess
+import io
+import wave
 
 import numpy as np
 import pytest
-import soundfile as sf
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 import server
 
 AUTH_HEADERS = {"x-api-key": server.API_KEY}
+
+
+def _pcm16_wav_bytes(samples: np.ndarray, sample_rate: int = 24000) -> bytes:
+    pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(pcm.tobytes())
+    return buf.getvalue()
 
 
 @pytest.fixture(autouse=True)
@@ -184,21 +195,19 @@ def test_health_ready_returns_200(client, tmp_path, monkeypatch):
 # Request validation: response_format / speed / seed
 # ---------------------------------------------------------------------------
 
-def test_speech_request_rejects_unknown_format():
-    with pytest.raises(ValidationError):
-        server.SpeechRequest(input="你好", response_format="ogg")
+def test_canonical_format_accepts_wav_and_pcm():
+    assert server.canonical_format("wav") == "wav"
+    assert server.canonical_format("pcm") == "pcm"
 
 
-@pytest.mark.parametrize("bad_speed", [0.0, 0.25, 0.49, 2.01, 4.0])
-def test_speech_request_rejects_speed_out_of_range(bad_speed):
-    with pytest.raises(ValidationError):
-        server.SpeechRequest(input="你好", speed=bad_speed)
+@pytest.mark.parametrize("bad_format", ["mp3", "mpeg", "opus", "aac", "flac", "ogg"])
+def test_canonical_format_rejects_unsupported(bad_format):
+    with pytest.raises(ValueError):
+        server.canonical_format(bad_format)
 
 
-@pytest.mark.parametrize("good_speed", [0.5, 1.0, 2.0])
-def test_speech_request_accepts_speed_boundaries(good_speed):
-    req = server.SpeechRequest(input="你好", speed=good_speed)
-    assert req.speed == good_speed
+def test_speech_request_default_speed_is_one():
+    assert server.SpeechRequest(input="你好").speed == 1.0
 
 
 def test_speech_request_rejects_negative_seed():
@@ -206,20 +215,22 @@ def test_speech_request_rejects_negative_seed():
         server.SpeechRequest(input="你好", seed=-1)
 
 
-def test_speech_endpoint_returns_422_for_invalid_format_and_speed(client):
+def test_speech_endpoint_returns_400_for_invalid_format_and_speed(client):
     bad_format = client.post(
         "/v1/audio/speech",
         headers=AUTH_HEADERS,
         json={"input": "你好", "response_format": "ogg"},
     )
-    assert bad_format.status_code == 422
+    assert bad_format.status_code == 400
+    assert "response_format" in bad_format.json()["detail"]
 
     bad_speed = client.post(
         "/v1/audio/speech",
         headers=AUTH_HEADERS,
         json={"input": "你好", "speed": 4.0},
     )
-    assert bad_speed.status_code == 422
+    assert bad_speed.status_code == 400
+    assert "speed" in bad_speed.json()["detail"]
 
     bad_seed = client.post(
         "/v1/audio/speech",
@@ -230,67 +241,46 @@ def test_speech_endpoint_returns_422_for_invalid_format_and_speed(client):
 
 
 # ---------------------------------------------------------------------------
-# Speed / mp3 handling
+# Removed formats / speed are rejected with explicit 400 errors
 # ---------------------------------------------------------------------------
 
-def test_apply_atempo_mp3_passes_explicit_format(monkeypatch):
-    captured = {}
-
-    def fake_run(cmd, **kwargs):
-        captured["cmd"] = cmd
-        out_path = cmd[-1]
-        with open(out_path, "wb") as f:
-            f.write(b"mp3-data")
-        return subprocess.CompletedProcess(cmd, 0, b"", b"")
-
-    monkeypatch.setattr(server.subprocess, "run", fake_run)
-
-    data = server.apply_atempo(b"input-bytes", "audio/mpeg", 1.5)
-    assert data == b"mp3-data"
-    cmd = captured["cmd"]
-    assert "-f" in cmd
-    f_idx = cmd.index("-f")
-    assert cmd[f_idx + 1] == "mp3"
-    assert cmd[-1].endswith("out.bin")
-
-
-def test_apply_atempo_raises_on_ffmpeg_failure(monkeypatch):
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 1, b"", b"boom")
-
-    monkeypatch.setattr(server.subprocess, "run", fake_run)
-    with pytest.raises(RuntimeError, match="ffmpeg atempo failed"):
-        server.apply_atempo(b"input-bytes", "audio/mpeg", 1.5)
-
-
-def test_create_speech_logs_and_falls_back_when_speed_fails(
-    client, monkeypatch, caplog
+@pytest.mark.parametrize("fmt", ["mp3", "mpeg", "opus", "aac", "flac", "ogg"])
+def test_create_speech_rejects_unsupported_format_with_400(
+    client, mock_run_cli, fmt
 ):
-    wav_buf = server.io.BytesIO()
-    samples = np.zeros(2400, dtype=np.float32)
-    sf.write(wav_buf, samples, 24000, format="WAV", subtype="PCM_16")
-    wav_bytes = wav_buf.getvalue()
+    resp = client.post(
+        "/v1/audio/speech",
+        headers=AUTH_HEADERS,
+        json={"input": "你好", "response_format": fmt},
+    )
+    assert resp.status_code == 400
+    assert "response_format" in resp.json()["detail"]
+    assert mock_run_cli == []
 
-    def fake_synth(text, seed, temperature):
-        return wav_bytes
 
-    def failing_atempo(data, media_type, speed):
-        raise RuntimeError("ffmpeg exploded")
+@pytest.mark.parametrize("speed", [0.5, 1.5, 2.0, 4.0])
+def test_create_speech_rejects_non_one_speed_with_400(
+    client, mock_run_cli, speed
+):
+    resp = client.post(
+        "/v1/audio/speech",
+        headers=AUTH_HEADERS,
+        json={"input": "你好", "response_format": "wav", "speed": speed},
+    )
+    assert resp.status_code == 400
+    assert "speed" in resp.json()["detail"]
+    assert mock_run_cli == []
 
-    monkeypatch.setattr(server, "synthesize_to_wav_bytes", fake_synth)
-    monkeypatch.setattr(server, "apply_atempo", failing_atempo)
 
-    with caplog.at_level("WARNING", logger="qwen3_tts_server"):
-        resp = client.post(
-            "/v1/audio/speech",
-            headers=AUTH_HEADERS,
-            json={"input": "你好", "response_format": "wav", "speed": 1.5},
-        )
-
+def test_create_speech_returns_wav_for_default_request(client, mock_run_cli):
+    resp = client.post(
+        "/v1/audio/speech",
+        headers=AUTH_HEADERS,
+        json={"input": "你好"},
+    )
     assert resp.status_code == 200
-    assert resp.content == wav_bytes
-    assert resp.headers["X-Speed-Fallback"] == "1"
-    assert any("Speed adjustment failed" in rec.message for rec in caplog.records)
+    assert resp.headers["content-type"].startswith("audio/wav")
+    assert resp.content.startswith(b"RIFF")
 
 
 # ---------------------------------------------------------------------------
@@ -326,15 +316,13 @@ def mock_run_cli(monkeypatch):
     def fake_run_cli(text, output_path, seed=server.DEFAULT_SEED, temperature=0.9, **kwargs):
         calls.append({"text": text, "seed": seed, "temperature": temperature})
         samples = np.zeros(2400, dtype=np.float32)
-        sf.write(output_path, samples, 24000, format="WAV", subtype="PCM_16")
+        output_path.write_bytes(_pcm16_wav_bytes(samples))
 
     monkeypatch.setattr(server, "run_cli", fake_run_cli)
     return calls
 
 
-def test_speech_cache_hit_and_key_includes_format_and_speed(
-    client, mock_run_cli, monkeypatch
-):
+def test_speech_cache_hit_and_key_includes_format(client, mock_run_cli):
     payload = {"input": "你好", "response_format": "wav"}
 
     first = client.post("/v1/audio/speech", headers=AUTH_HEADERS, json=payload)
@@ -356,22 +344,3 @@ def test_speech_cache_hit_and_key_includes_format_and_speed(
     assert pcm.status_code == 200
     assert pcm.headers["X-Cache"] == "MISS"
     assert len(mock_run_cli) == 2
-
-    monkeypatch.setattr(server, "apply_atempo", lambda data, media_type, speed: data)
-    faster = client.post(
-        "/v1/audio/speech",
-        headers=AUTH_HEADERS,
-        json={"input": "你好", "response_format": "wav", "speed": 1.5},
-    )
-    assert faster.status_code == 200
-    assert faster.headers["X-Cache"] == "MISS"
-    assert len(mock_run_cli) == 3
-
-    faster_again = client.post(
-        "/v1/audio/speech",
-        headers=AUTH_HEADERS,
-        json={"input": "你好", "response_format": "wav", "speed": 1.5},
-    )
-    assert faster_again.status_code == 200
-    assert faster_again.headers["X-Cache"] == "HIT"
-    assert len(mock_run_cli) == 3

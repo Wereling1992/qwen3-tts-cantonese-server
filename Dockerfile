@@ -18,11 +18,12 @@ WORKDIR /src
 ARG QWEN3_TTS_CPP_REPO=https://github.com/Danmoreng/qwen3-tts.cpp.git
 ARG QWEN3_TTS_CPP_REF=16bb5afcd06311031c72a8488f8d59660dc2fb46
 
-# Full clone of the pinned commit + submodules
-RUN git clone "${QWEN3_TTS_CPP_REPO}" qwen3-tts.cpp \
+# Shallow clone of the pinned commit + shallow submodules
+RUN git clone --depth 1 "${QWEN3_TTS_CPP_REPO}" qwen3-tts.cpp \
     && cd qwen3-tts.cpp \
+    && git fetch --depth 1 origin "${QWEN3_TTS_CPP_REF}" \
     && git checkout "${QWEN3_TTS_CPP_REF}" \
-    && git submodule update --init --recursive \
+    && git submodule update --init --recursive --depth 1 \
     && test -f ggml/CMakeLists.txt \
     && test -f ggml/include/ggml.h
 
@@ -63,8 +64,6 @@ FROM python:3.12-slim-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
-    libsndfile1 \
-    ffmpeg \
     curl \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -97,13 +96,12 @@ ENV MODELS_DIR=/models \
     MAX_CHARS_PER_CHUNK=45 \
     HOST=0.0.0.0 \
     PORT=3430 \
-    HF_HUB_ENABLE_HF_TRANSFER=0 \
     LD_LIBRARY_PATH=/usr/local/lib
 
 EXPOSE 3430
 
 HEALTHCHECK --interval=30s --timeout=15s --start-period=300s --retries=5 \
-    CMD curl -f http://localhost:3430/health || exit 1
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:3430/health', timeout=10)" || exit 1
 
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["python", "server.py"]
