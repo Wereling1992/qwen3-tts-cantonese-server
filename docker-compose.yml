@@ -1,7 +1,7 @@
 services:
   qwen3-tts-cantonese:
     build: .
-    image: wereling1992/qwen3-tts-cantonese:latest
+    image: wereling1992/qwen3-tts-cantonese-server:1.1.1
     container_name: qwen3-tts-cantonese
     restart: unless-stopped
     ports:

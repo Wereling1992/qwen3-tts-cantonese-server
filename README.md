@@ -1,7 +1,7 @@
 # Qwen3-TTS Cantonese Server
 
 [![GitHub](https://img.shields.io/badge/GitHub-Wereling1992%2Fqwen3--tts--cantonese--server-blue?logo=github)](https://github.com/Wereling1992/qwen3-tts-cantonese-server)
-[![Docker Pulls](https://img.shields.io/docker/pulls/wereling1992/qwen3-tts-cantonese)](https://hub.docker.com/r/wereling1992/qwen3-tts-cantonese)
+[![Docker Pulls](https://img.shields.io/docker/pulls/wereling1992/qwen3-tts-cantonese-server)](https://hub.docker.com/r/wereling1992/qwen3-tts-cantonese-server)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 Hong Kong **Cantonese** Text-to-Speech server (**CPU-only**) with an **OpenAI-compatible** API.
@@ -13,7 +13,7 @@ Hong Kong **Cantonese** Text-to-Speech server (**CPU-only**) with an **OpenAI-co
 - **Auth**: API Key
 - **Long text**: auto-chunked (≤ 45 chars)
 
-**Docker Hub:** [wereling1992/qwen3-tts-cantonese](https://hub.docker.com/r/wereling1992/qwen3-tts-cantonese)
+**Docker Hub:** [wereling1992/qwen3-tts-cantonese-server](https://hub.docker.com/r/wereling1992/qwen3-tts-cantonese-server)
 
 ## Features
 
@@ -23,6 +23,7 @@ Hong Kong **Cantonese** Text-to-Speech server (**CPU-only**) with an **OpenAI-co
 - Auto-chunking for long text (≤ 45 chars)
 - Built-in Hong Kong Cantonese speaker
 - Healthcheck included
+- In-memory response cache (repeat request returns `X-Cache: HIT`)
 
 ## Quick Start
 
@@ -35,10 +36,12 @@ docker run -d \
   -e API_KEY=MySuperSafeKey \
   -v qwen3-tts-models:/models \
   --restart unless-stopped \
-  wereling1992/qwen3-tts-cantonese:latest
+  wereling1992/qwen3-tts-cantonese-server:1.1.1
 ```
 
-First start downloads the model (~2.3 GB) into the volume. Later starts reuse it.
+First start downloads the model (~2.3 GB, checksum-verified) into the volume. Later starts reuse it.
+
+Images are published for linux/amd64 and linux/arm64 (about 77 MB / 76 MB compressed); `latest` points at 1.1.1.
 
 #### Health check
 
@@ -110,8 +113,8 @@ docker compose up -d --build
 | model           | string | hk-cantonese-cc0 | Any string (for compatibility)                 |
 | input           | string | **required**   | Text to synthesize (colloquial Cantonese best)  |
 | voice           | string | hk_voice_343   | Only this baked speaker is supported             |
-| response_format | string | wav            | wav / mp3 / pcm                                  |
-| speed           | float  | 1.0            | 0.5–2.0 (best-effort)                            |
+| response_format | string | wav            | wav / pcm only; anything else returns 400        |
+| speed           | float  | 1.0            | 1.0 only; other values return 400                |
 | seed            | int    | 20260905       | Reproducible output                              |
 | temperature     | float  | 0.9            | Keep the default; too low can loop               |
 
@@ -133,6 +136,8 @@ docker compose up -d --build
 - Best results with **colloquial Cantonese**. Written Chinese may mispronounce more.
 - This build uses a **baked speaker** — voice cloning from reference audio is **not** supported.
 - Keep default sampling (temperature ≈ 0.9). Greedy / very low temperature can loop.
+- Current version: **1.1.1**.
+- The Docker image ships without ffmpeg; audio is converted in-process to WAV/PCM only.
 
 ## License
 
