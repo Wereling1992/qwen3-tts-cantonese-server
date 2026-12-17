@@ -9,23 +9,25 @@ Uses Danmoreng/qwen3-tts.cpp + jmtl/hk-cantonese-cc0-qwen3-tts-GGUF
 from __future__ import annotations
 
 import argparse
-import hashlib
+import hmac
 import io
+import logging
 import os
 import re
 import subprocess
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
 import psutil
 import soundfile as sf
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import Response
-from pydantic import BaseModel, Field
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field, field_validator
 
 # ---------------------------------------------------------------------------
 # Config
@@ -52,6 +54,48 @@ REQUIRE_API_KEY = os.environ.get("REQUIRE_API_KEY", "1").lower() not in {
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "3430"))
 
+CACHE_MAX_ITEMS = 128
+CACHE_MAX_BYTES = 256 * 1024 * 1024
+
+logger = logging.getLogger("qwen3_tts_server")
+
+
+def validate_config(
+    *,
+    api_key: str,
+    require_api_key: bool,
+    max_chars_per_chunk: int,
+    n_threads: int,
+    default_seed: int,
+    port: int,
+) -> None:
+    """Fail fast on invalid configuration instead of misbehaving at runtime."""
+    problems: list[str] = []
+    if max_chars_per_chunk < 1:
+        problems.append("MAX_CHARS_PER_CHUNK must be >= 1")
+    if n_threads < 0:
+        problems.append("N_THREADS must be >= 0")
+    if default_seed < 0:
+        problems.append("DEFAULT_SEED must be >= 0")
+    if not 1 <= port <= 65535:
+        problems.append("PORT must be between 1 and 65535")
+    if require_api_key and (not api_key.strip() or api_key.strip().lower() == "changeme"):
+        problems.append(
+            "API_KEY must be set to a non-default value when REQUIRE_API_KEY is enabled"
+        )
+    if problems:
+        raise RuntimeError("Invalid configuration: " + "; ".join(problems))
+
+
+validate_config(
+    api_key=API_KEY,
+    require_api_key=REQUIRE_API_KEY,
+    max_chars_per_chunk=MAX_CHARS_PER_CHUNK,
+    n_threads=N_THREADS,
+    default_seed=DEFAULT_SEED,
+    port=PORT,
+)
+
 PROCESS = psutil.Process()
 CLI_LOCK = threading.Lock()  # qwen3-tts-cli is not designed for concurrent use
 
@@ -66,7 +110,7 @@ app = FastAPI(
         "Model: jmtl/hk-cantonese-cc0-qwen3-tts-GGUF (v0.0.5). "
         "Runtime: Danmoreng/qwen3-tts.cpp"
     ),
-    version="1.0.0",
+    version="1.0.1",
 )
 
 
@@ -85,7 +129,9 @@ def verify_api_key(
         token = authorization[7:].strip()
     elif x_api_key:
         token = x_api_key.strip()
-    if not token or token != API_KEY:
+    if not token or not hmac.compare_digest(
+        token.encode("utf-8"), API_KEY.encode("utf-8")
+    ):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 
@@ -99,6 +145,8 @@ _SPLIT_RE = re.compile(r"([，。：；！？\n]+|[.!?;:\n]+)")
 
 def chunk_text(text: str, max_chars: int = MAX_CHARS_PER_CHUNK) -> list[str]:
     """Split long Cantonese text into safe chunks for the model."""
+    if max_chars < 1:
+        raise ValueError("max_chars must be >= 1")
     text = text.strip()
     if not text:
         return []
@@ -274,11 +322,67 @@ def wav_to_format(wav_bytes: bytes, fmt: str) -> tuple[bytes, str]:
                 timeout=60,
             )
             if proc.returncode != 0 or not out_path.exists():
-                # Fallback to WAV
+                err = (proc.stderr or b"").decode("utf-8", errors="replace")[:300]
+                logger.warning("ffmpeg mp3 conversion failed, falling back to WAV: %s", err)
                 return wav_bytes, "audio/wav"
             return out_path.read_bytes(), "audio/mpeg"
-    # Unknown → WAV
-    return wav_bytes, "audio/wav"
+    raise ValueError(f"Unsupported response_format: {fmt!r}")
+
+
+# ---------------------------------------------------------------------------
+# Result cache (LRU, bounded by item count and total bytes)
+# ---------------------------------------------------------------------------
+
+class ResultCache:
+    def __init__(self, max_items: int = CACHE_MAX_ITEMS, max_bytes: int = CACHE_MAX_BYTES) -> None:
+        self._max_items = max_items
+        self._max_bytes = max_bytes
+        self._items: OrderedDict[tuple[Any, ...], tuple[bytes, str, int]] = OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple[Any, ...]) -> Optional[tuple[bytes, str, int]]:
+        with self._lock:
+            item = self._items.get(key)
+            if item is None:
+                return None
+            self._items.move_to_end(key)
+            return item
+
+    def put(self, key: tuple[Any, ...], data: bytes, media_type: str, chunks: int) -> None:
+        size = len(data)
+        if size > self._max_bytes:
+            return
+        with self._lock:
+            old = self._items.pop(key, None)
+            if old is not None:
+                self._bytes -= len(old[0])
+            self._items[key] = (data, media_type, chunks)
+            self._bytes += size
+            while len(self._items) > self._max_items or self._bytes > self._max_bytes:
+                _, evicted = self._items.popitem(last=False)
+                self._bytes -= len(evicted[0])
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+            self._bytes = 0
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._items)
+
+
+RESULT_CACHE = ResultCache()
+
+_ALLOWED_FORMATS = {"wav", "mp3", "mpeg", "pcm"}
+
+
+def canonical_format(fmt: str) -> str:
+    fmt = (fmt or "wav").strip().lower()
+    if fmt not in _ALLOWED_FORMATS:
+        raise ValueError(f"Unsupported response_format: {fmt!r}")
+    return "mp3" if fmt == "mpeg" else fmt
 
 
 # ---------------------------------------------------------------------------
@@ -290,10 +394,15 @@ class SpeechRequest(BaseModel):
     input: str = Field(..., min_length=1, max_length=4096)
     voice: str = Field(default="hk_voice_343")
     response_format: str = Field(default="wav")
-    speed: float = Field(default=1.0, ge=0.25, le=4.0)
+    speed: float = Field(default=1.0, ge=0.5, le=2.0)
     # Extra
-    seed: Optional[int] = None
+    seed: Optional[int] = Field(default=None, ge=0)
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+
+    @field_validator("response_format")
+    @classmethod
+    def _validate_response_format(cls, value: str) -> str:
+        return canonical_format(value)
 
 
 # ---------------------------------------------------------------------------
@@ -301,12 +410,12 @@ class SpeechRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 @app.get("/health")
-def health() -> dict[str, Any]:
+def health() -> JSONResponse:
     talker_ok = any(TALKER_DIR.glob("qwen-talker*.gguf")) if TALKER_DIR.exists() else False
     codec_ok = CODEC_PATH.exists()
     cli_ok = CLI_BIN.exists()
     ready = talker_ok and codec_ok and cli_ok
-    return {
+    payload = {
         "status": "ok" if ready else "not_ready",
         "ok": ready,
         "model": "jmtl/hk-cantonese-cc0-qwen3-tts-GGUF",
@@ -318,6 +427,7 @@ def health() -> dict[str, Any]:
         "rss_mb": round(PROCESS.memory_info().rss / 1024 / 1024, 1),
         "max_chars_per_chunk": MAX_CHARS_PER_CHUNK,
     }
+    return JSONResponse(content=payload, status_code=200 if ready else 503)
 
 
 @app.get("/v1/models")
@@ -362,8 +472,22 @@ def create_speech(
     # Voice is fixed for this model; accept any but always use the baked one
     seed = body.seed if body.seed is not None else DEFAULT_SEED
     temperature = body.temperature if body.temperature is not None else 0.9
+    fmt = canonical_format(body.response_format)
+    speed = float(body.speed)
 
     t0 = time.perf_counter()
+    cache_key = (text, seed, float(temperature), SPEAKER, speed, fmt)
+    cached = RESULT_CACHE.get(cache_key)
+    if cached is not None:
+        data, media_type, chunk_count = cached
+        elapsed = time.perf_counter() - t0
+        headers = {
+            "X-Elapsed-Seconds": f"{elapsed:.3f}",
+            "X-Chunks": str(chunk_count),
+            "X-Cache": "HIT",
+        }
+        return Response(content=data, media_type=media_type, headers=headers)
+
     try:
         wav_bytes = synthesize_to_wav_bytes(
             text=text,
@@ -377,22 +501,29 @@ def create_speech(
     except subprocess.TimeoutExpired:
         raise HTTPException(status_code=504, detail="Synthesis timed out") from None
 
-    data, media_type = wav_to_format(wav_bytes, body.response_format)
-    elapsed = time.perf_counter() - t0
+    data, media_type = wav_to_format(wav_bytes, fmt)
 
     # Optional speed change via ffmpeg (simple pitch-preserving time stretch is hard;
     # for now we only support speed≈1.0 cleanly; non-1.0 is best-effort)
-    if abs(body.speed - 1.0) > 0.05 and body.response_format.lower() in {"wav", "mp3", "pcm"}:
-        # Best-effort: use atempo (limited range 0.5-2.0)
+    speed_fallback = False
+    if abs(speed - 1.0) > 0.05 and fmt in {"wav", "mp3", "pcm"}:
         try:
-            data = apply_atempo(data, media_type, body.speed)
-        except Exception:
-            pass  # keep original
+            data = apply_atempo(data, media_type, speed)
+        except Exception as e:
+            speed_fallback = True
+            logger.warning("Speed adjustment failed; returning original speed: %s", e)
+
+    elapsed = time.perf_counter() - t0
+    chunk_count = len(chunk_text(text))
+    RESULT_CACHE.put(cache_key, data, media_type, chunk_count)
 
     headers = {
         "X-Elapsed-Seconds": f"{elapsed:.3f}",
-        "X-Chunks": str(len(chunk_text(text))),
+        "X-Chunks": str(chunk_count),
+        "X-Cache": "MISS",
     }
+    if speed_fallback:
+        headers["X-Speed-Fallback"] = "1"
     return Response(content=data, media_type=media_type, headers=headers)
 
 
@@ -416,7 +547,7 @@ def apply_atempo(data: bytes, media_type: str, speed: float) -> bytes:
                 "ffmpeg", "-y", "-i", str(in_path),
                 "-filter:a", f"atempo={speed}",
                 "-codec:a", "libmp3lame", "-qscale:a", "2",
-                str(out_path),
+                "-f", "mp3", str(out_path),
             ]
         else:
             # pcm s16le 24k mono
@@ -426,10 +557,14 @@ def apply_atempo(data: bytes, media_type: str, speed: float) -> bytes:
                 "-filter:a", f"atempo={speed}",
                 "-f", "s16le", str(out_path),
             ]
-        proc = subprocess.run(cmd, capture_output=True, timeout=60)
-        if proc.returncode == 0 and out_path.exists():
-            return out_path.read_bytes()
-    return data
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise RuntimeError(f"ffmpeg atempo failed: {e}") from e
+        if proc.returncode != 0 or not out_path.exists():
+            err = (proc.stderr or b"").decode("utf-8", errors="replace")[:300]
+            raise RuntimeError(f"ffmpeg atempo failed (code {proc.returncode}): {err}")
+        return out_path.read_bytes()
 
 
 # ---------------------------------------------------------------------------

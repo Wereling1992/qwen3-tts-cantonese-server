@@ -10,7 +10,7 @@ services:
       # Persist models so they are only downloaded once
       - qwen3-tts-models:/models
     environment:
-      - API_KEY=${API_KEY:-changeme}
+      - API_KEY=${API_KEY:?API_KEY must be set and must not be "changeme"}
       - REQUIRE_API_KEY=1
       - SPEAKER=hk_voice_343
       - DEFAULT_SEED=20260905
