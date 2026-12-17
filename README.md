@@ -9,6 +9,8 @@ Hong Kong Cantonese text-to-speech server that runs entirely on CPU and speaks t
 - **Data source:** model weights from [jmtl/hk-cantonese-cc0-qwen3-tts-GGUF](https://huggingface.co/jmtl/hk-cantonese-cc0-qwen3-tts-GGUF) on Hugging Face, downloaded on first start (~2.3 GB) into the `/models` volume
 - **Runs as:** a standalone Docker container on CPU only, serving the OpenAI-compatible API on port `3430`
 
+Documentation is also available in [繁體中文](README.zh-HK.md).
+
 ## Features
 
 - **OpenAI-compatible API:** `POST /v1/audio/speech`, plus `GET /v1/models` and `GET /v1/voices`. API key auth works with `x-api-key` or `Authorization: Bearer`.
