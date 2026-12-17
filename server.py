@@ -105,7 +105,7 @@ app = FastAPI(
         "Model: jmtl/hk-cantonese-cc0-qwen3-tts-GGUF (v0.0.5). "
         "Runtime: Danmoreng/qwen3-tts.cpp"
     ),
-    version="1.1.0",
+    version="1.1.1",
 )
 
 

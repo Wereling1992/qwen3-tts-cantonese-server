@@ -32,24 +32,28 @@ WORKDIR /src/qwen3-tts.cpp
 # CPU-only build with arch-specific flags.
 # ARM64 needs +fp16 or the NEON fp16 intrinsics fail to inline.
 # x86_64 keeps a portable baseline (no -march=native).
+# Upstream CMakeLists.txt hardcodes "-O3 -march=native" into
+# CMAKE_CXX_FLAGS_RELEASE, which overrides our -march and breaks the ARM FP16
+# compile under buildx. Use RelWithDebInfo (same -O3, no -g) so our explicit
+# flags are the ones that take effect.
 RUN set -eux; \
     ARCH="$(uname -m)"; \
     if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then \
       EXTRA_FLAGS="-march=armv8.2-a+fp16 -Wno-pedantic"; \
     else \
-      EXTRA_FLAGS="-O3 -Wno-pedantic"; \
+      EXTRA_FLAGS="-Wno-pedantic"; \
     fi; \
     cmake -S . -B build \
-        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_BUILD_TYPE=RelWithDebInfo \
         -DGGML_CUDA=OFF \
         -DQWEN3_TTS_CUDA=OFF \
         -DQWEN3_TTS_EMBED_GGML=ON \
         -DGGML_NATIVE=OFF \
         -DBUILD_SHARED_LIBS=ON \
         -DCMAKE_CXX_FLAGS="${EXTRA_FLAGS}" \
-        -DCMAKE_CXX_FLAGS_RELEASE="-O3 ${EXTRA_FLAGS}" \
+        -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O3 ${EXTRA_FLAGS}" \
         -DCMAKE_C_FLAGS="${EXTRA_FLAGS}" \
-        -DCMAKE_C_FLAGS_RELEASE="-O3 ${EXTRA_FLAGS}" \
+        -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O3 ${EXTRA_FLAGS}" \
     && cmake --build build -j"$(nproc)" \
     && test -x build/qwen3-tts-cli \
     && mkdir -p /opt/qwen3-tts/bin /opt/qwen3-tts/lib \

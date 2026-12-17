@@ -122,3 +122,95 @@ curl Docker Hub API → repo not found（從未出過 image）；CI 無 docker b
 3. **`.part` 續傳／離線 fail-fast 實測**：代碼審查級，未模擬斷線重跑
 4. **CI on GitHub**：未 push 未跑
 5. **真實語音輸出質素**：49 tests 全 mock，冇真模型合成（本 repo 一貫做法，build 都未通）
+
+---
+---
+
+# 第 2 輪 — 1.1.1（CI 修復＋Docker build 修復，2026-12-17）
+
+- **結論**：**PASS**（0 嚴重、3 建議優化；上輪「arm64 build 係原有問題」嘅阻塞項**本輪已醫好**）
+- **範圍**：`HEAD 45dbf0a == origin/main`（1.1.0 已出街）；工作樹 3 檔未 commit：`Dockerfile`（+8/-4，Release→RelWithDebInfo flag 修復）、`requirements-dev.txt`（+1，`httpx2>=2.0.0`）、`server.py`（1 行，1.1.0→1.1.1）——同小修單一致 ✓；`requirements.txt` diff **空**（四條唔郁）✓；README／entrypoint 本輪零改 ✓
+- **審查人**：Reviewer（只寫 REVIEW.md；零改 code、零 commit/push、零 docker push、冇 rmi 他人 image）
+
+## 1. Task A — CI 修復：**治本成立**
+
+- **根因實證**：`gh run list` — v1.1.0 兩個 run（main＋tag）**failure、16s**（即係 collection error 快死）；v1.0.1 全 success → 紅係 1.1.0 刪 httpx 引入 ✓
+- **我自己起乾淨 venv**（`/tmp/q3rev-venv`，全新 `pip install -r requirements.txt -r requirements-dev.txt`，唔用 Coder 個 `/tmp/q3venv`）：**49 passed**＋`ruff check` **All checks passed**；裝到 `httpx2 2.18.1`、`starlette 1.10.0` → dev 檔補 `httpx2>=2.0.0` 係對症（starlette 1.10 TestClient 要 httpx2）✓
+- **注意口徑**：我嘅乾淨 venv 係系統 Python 3.15.2（本機冇 python3.12/3.13），CI 用 3.12——失敗係缺依賴（同 Python 版本無關），但嚴格講「**push 後 CI 綠**」先係終驗，列入未驗項
+
+## 2. Task B — Docker flag 修復：**root cause 坐實＋修法有效**
+
+**Root cause 我獨立實證**（shallow checkout pinned `16bb5af` 讀上游源碼）：
+```
+CMakeLists.txt:12:  set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -march=native")
+```
+plain `set()`（非 cache）**蓋走**我哋 `-DCMAKE_CXX_FLAGS_RELEASE=...` 嘅值 → Release 下最終旗標尾係 `-march=native`；Docker Desktop Linux VM 入面 native 讀到 generic arm64（冇 fp16 算術）→ `vfmaq_f16` 炸——上輪 baseline 失敗嘅完整機制，同 CCode「verbose log 尾係 -march=native」講法一致。
+
+**修法核查**：
+- `Release → RelWithDebInfo`：上游 L12 只寫 RELEASE，**唔掂 RELWITHDEBINFO** → 我哋 `-DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O3 ${EXTRA}"` 生效 ✓；上游／ggml **零**其他 build-type 條件邏輯（grep `STREQUAL "Release"`／`CONFIG:Release` 全空）→ 冇副作用 ✓
+- `-g`：RelWithDebInfo 預設嘅 `-O2 -g -DNDEBUG` 成個被我哋嘅 `-O3 ...` 蓋走 → **冇 -g、有 -O3**，優化冇降 ✓；`-DNDEBUG` 新舊都冇（舊嘅 Release 預設亦被 -D 蓋走）→ assert 行為不變 ✓
+- **verbose 實證（我親 build，`--progress=plain`）**：全日誌 `-march=` 只有 `armv8.2-a+fp16`、**`march=native` 出現 0 次**、編譯行有 `-O3`；build **exit 0**（上輪同位失敗）✓
+- x86_64：`EXTRA_FLAGS` 得 `-Wno-pedantic`，-O3 由 RELWITHDEBINFO 帶入 → **冇 march 漏網**（靜態推導＋Arm 分支實證；x86 自己 build 未跑，見未驗項）
+
+## 3. Image 抽驗（雙架構，我自己跑）
+
+| 驗證 | 結果 |
+|---|---|
+| arm64 import（**我 build 嘅** `qwen3-111-arm64-review`） | `server.app.version = 1.1.1` ✓ |
+| amd64 import（Coder 留低 `1.1.1-amd64`，模擬） | `1.1.1` ✓ |
+| arm64 `/health`（無模型，bypass entrypoint） | **503**，`cli_exists: true`、talker/codec false ✓ 同 CCode 報一致；`rss_mb: 57.1`（statm 喺容器讀到） |
+| amd64 `/health`（同上） | **503**，`cli_exists: true` ✓；`rss_mb: 79.6` |
+| 我嘅 build 同 Coder 個 | 同為 345MB（`docker images`），內容口徑一致 |
+
+**額外發現**：我第一個測試容器（有 entrypoint、無 volume）**靜靜雞落齊 2.3GB 模型→server 起→healthcheck 連續 200**——即係 entrypoint curl 下載＋sha256 驗證路徑**實際行通過一次**（日誌隨容器刪咗未截到，屬半證據；上輪「真落 2.3GB」未驗項算係間接補到一半）。
+
+## 4. 大細口徑查清（76.8 vs 322 之謎）
+
+| 口徑 | arm64 | amd64 |
+|---|---|---|
+| `docker images`（解壓） | **345 MB** | **322 MB** |
+| `docker save \| gzip -6` | **75,463,584 B = 75.5 MB** | **76,212,782 B = 76.2 MB** |
+
+**兩個數都啱**：345/322 係解壓口徑、76.8 係 gzip 口徑（我量 76.2，差 0.6MB 係 gzip 層級／來源差異）。上輪口頭「amd64 76.8MB」同今輪「322MB」唔係矛盾，係冇標口徑——以後報數要寫明。
+
+## 5. 版本／requirements／secret
+
+- 版本：全 repo 唯一版本位 `server.py:108 = "1.1.1"`，零 `1.1.0` 殘留（code／compose／CI／tests 全 grep）✓
+- `requirements.txt` 四條零改動（`git diff` 空）✓
+- secret 掃描零命中（命中全係 config 傳參／test fixture 假陽性）✓；無 `.env`
+- `git status` 恰好 3 檔、`requirements.txt` 冇掂、README 冇掂 ✓
+
+## 6. 問題
+
+### 嚴重
+
+**無。**（上輪嘅 arm64 build 阻塞項已修，我親 build exit 0 實證）
+
+### 建議優化
+
+1. **x86_64 build leg 我未親跑**：修法對 x86 嘅「冇 march 漏網」係靜態推導（上游 RELWITHDEBINFO 唔掂、`EXTRA_FLAGS` 冇 march）——出街前 Docker 發佈員 buildx amd64 會做終驗，屬流程內
+2. **「push 後 CI 綠」未驗**：修復我喺乾淨 venv 證實，但 GitHub 上 3.12 環境要等 push 先知（`gh run list` 確認現有最後兩個 run 係 v1.1.0 failure）
+3. **健康檢查口徑**：B3 嘅「無模型 503」要 bypass entrypoint 先做得到（entrypoint 有模型缺失就自動下載，落齊就係 200）——建議小修單／測試文件寫明呢點，避免下輪 reviewer 同 CCode 對唔上（CCode 報嘅 503 同我一致，但大家都係 bypass 過程；純記錄）
+
+## 7. 我親跑嘅指令（摘要）
+
+```
+git diff（3 檔）＋requirements.txt diff 空核實
+乾淨 venv /tmp/q3rev-venv：pip install -r requirements.txt -r requirements-dev.txt
+  → 49 passed（0.49s）＋ ruff All checks passed；httpx2 2.18.1／starlette 1.10.0
+gh run list → v1.1.0 failure×2（16s）、v1.0.1 success×2
+上游 CMakeLists.txt:12 root cause 讀源碼；grep ggml/upstream 零 build-type 條件
+docker build --progress=plain（我嘅，temp copy）→ exit 0；grep 全 log：march= 只有 armv8.2-a+fp16、native 0 次、-O3 在
+雙架構 import → 1.1.1×2；雙架構 /health（無模型）→ 503＋cli_exists true×2
+docker images＋save|gzip ×2 → 345/322MB 解壓、75.5/76.2MB gzip
+版本 grep／requirements 四條／secret 掃描
+```
+
+**清理**：我嘅 `qwen3-111-arm64-review` image 已刪、測試容器（q3-review/q3-h/q3-h64）全刪；**Coder 留低嘅 `1.1.1-arm64`／`1.1.1-amd64` 保留冇掂**（Docker 發佈員要用）；產物只喺 `/tmp`（q3-worktree、q3rev-venv、兩份 build log）。工作樹零改動（`git status` 仍原 3 檔）。
+
+## 8. 未驗項（第 2 輪）
+
+1. **push 後 GitHub CI（Python 3.12）綠**：終驗要等 push；本地乾淨 venv（3.15）已綠
+2. **x86_64 自己 build**：未跑（靜態推導＋發佈員流程會驗）
+3. 真實 HF 2.3GB 下載**日誌級**證據：有間接實證（§3 額外發現）但冇截到 `>>> Verified` 字面
+4. 真實語音輸出質素：依然全 mock
